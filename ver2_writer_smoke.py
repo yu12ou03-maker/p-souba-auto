@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Manual-only, synthetic-data HTTP smoke for the isolated Ver.2 GAS writer.
+
+Never use this against production. Secrets are read from the environment and
+never printed. Requests use stable IDs so an ambiguous response is reconciled
+by resending the identical signed envelope within the writer's time window.
+"""
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import hashlib
+import hmac
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+MAX_RESPONSE_BYTES = 4096
+ALLOWED_ENTRY_HOST = "script.google.com"
+ALLOWED_REDIRECT_HOST = "script.googleusercontent.com"
+NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+REQUEST_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+
+
+def canonical(value):
+    if isinstance(value, list):
+        return "[" + ",".join(canonical(v) for v in value) + "]"
+    if isinstance(value, dict):
+        keys = sorted(value, key=lambda k: k.encode("utf-16-be", errors="surrogatepass"))
+        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + canonical(value[k]) for k in keys) + "}"
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme != "https" or parsed.hostname != ALLOWED_REDIRECT_HOST or parsed.port not in (None, 443):
+            raise RuntimeError("REDIRECT_HOST_REJECTED")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def validate_url(url):
+    p = urllib.parse.urlparse(url)
+    if (p.scheme != "https" or p.hostname != ALLOWED_ENTRY_HOST or p.port not in (None, 443)
+            or not p.path.startswith("/macros/s/") or not p.path.endswith("/exec")
+            or p.query or p.fragment or p.username or p.password):
+        raise ValueError("WRITER_URL_REJECTED")
+
+
+def signed(secret, source, records, request_id, nonce):
+    ts = int(time.time())
+    digest = hashlib.sha256(canonical(records).encode("utf-8")).hexdigest()
+    msg = f"ver2-v1\n{source}\n{ts}\n{nonce}\n{request_id}\n{digest}".encode("utf-8")
+    sig = base64.b64encode(hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).digest()).decode("ascii")
+    return {"version": 1, "source_id": source, "timestamp": ts, "nonce": nonce,
+            "request_id": request_id, "records": records, "signature": sig}
+
+
+def post(url, envelope, timeout=25):
+    data = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    opener = urllib.request.build_opener(SafeRedirect())
+    try:
+        with opener.open(req, timeout=timeout) as response:
+            final = urllib.parse.urlparse(response.geturl())
+            if final.scheme != "https" or final.hostname not in (ALLOWED_ENTRY_HOST, ALLOWED_REDIRECT_HOST):
+                raise RuntimeError("RESPONSE_HOST_REJECTED")
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code >= 500:
+            raise RuntimeError("HTTP_SERVER_ERROR") from None
+        raise RuntimeError("HTTP_REJECTED") from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise RuntimeError("HTTP_OUTCOME_UNKNOWN") from None
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise RuntimeError("RESPONSE_TOO_LARGE")
+    try:
+        result = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise RuntimeError("RESPONSE_INVALID") from None
+    if not isinstance(result, dict) or result.get("status") not in ("ok", "rejected"):
+        raise RuntimeError("RESPONSE_INVALID")
+    return result
+
+
+def send_reconcile(url, envelope):
+    # One original request and at most one identical replay. Never create a new
+    # request ID or nonce after an unknown outcome.
+    try:
+        return post(url, envelope)
+    except RuntimeError as exc:
+        if str(exc) not in ("HTTP_OUTCOME_UNKNOWN", "HTTP_SERVER_ERROR"):
+            raise
+        return post(url, envelope)
+
+
+def main():
+    url = os.environ.get("VER2_STAGING_GAS_URL", "")
+    secret = os.environ.get("VER2_HMAC_SECRET", "")
+    source = os.environ.get("VER2_ALLOWED_SOURCE_ID", "")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+    if not url or len(secret.encode("utf-8")) < 32 or not source or not run_id:
+        raise RuntimeError("SMOKE_CONFIG_MISSING")
+    validate_url(url)
+    request_id = f"smoke_{run_id}_{attempt}"
+    nonce = f"nonce_{run_id}_{attempt}"
+    if not REQUEST_RE.fullmatch(request_id) or not NONCE_RE.fullmatch(nonce):
+        raise RuntimeError("SMOKE_ID_INVALID")
+
+    records = [
+        {"business_key": f"smoke:actions:{run_id}:a", "record_type": "web",
+         "payload": {"fixture": "synthetic", "item": "a"}},
+        {"business_key": f"smoke:actions:{run_id}:b", "record_type": "web",
+         "payload": {"fixture": "synthetic", "item": "b"}},
+    ]
+    valid = signed(secret, source, records, request_id, nonce)
+    invalid = dict(valid)
+    invalid["signature"] = base64.b64encode(b"invalid synthetic signature").decode("ascii")
+    denied = send_reconcile(url, invalid)
+    if denied.get("status") != "rejected" or denied.get("code") != "AUTHENTICATION_FAILED":
+        raise RuntimeError("AUTH_REJECTION_ASSERTION_FAILED")
+
+    # Two simultaneous deliveries of the same stable request prove lock +
+    # idempotency behavior. A busy response is reconciled with the same envelope.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(send_reconcile, url, valid) for _ in range(2)]
+        results = [f.result() for f in futures]
+    codes = sorted(r.get("code", "") for r in results)
+    if codes != ["DUPLICATE_VERIFIED", "VERIFIED"]:
+        raise RuntimeError("CONCURRENCY_OR_READBACK_ASSERTION_FAILED")
+
+    # Discard the caller's first acknowledged result to model an unknown client
+    # outcome, then resend the identical envelope and require duplicate proof.
+    first = send_reconcile(url, valid)
+    if first.get("code") not in ("VERIFIED", "DUPLICATE_VERIFIED"):
+        raise RuntimeError("INITIAL_SAVE_ASSERTION_FAILED")
+    recovered = send_reconcile(url, valid)
+    if recovered.get("status") != "ok" or recovered.get("code") != "DUPLICATE_VERIFIED":
+        raise RuntimeError("UNKNOWN_OUTCOME_RECONCILIATION_FAILED")
+
+    print(json.dumps({"status": "PASS", "auth_rejection": "PASS", "batch": 2,
+                      "parallel_idempotency": "PASS", "replay_reconciliation": "PASS",
+                      "server_readback": "PASS"}, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        code = str(exc) if re.fullmatch(r"[A-Z0-9_]{1,64}", str(exc)) else "SMOKE_FAILED"
+        print(json.dumps({"status": "FAIL", "code": code}, separators=(",", ":")), file=sys.stderr)
+        sys.exit(1)
