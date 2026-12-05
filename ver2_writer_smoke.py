@@ -72,7 +72,7 @@ def post(url, envelope, timeout=25):
     try:
         with _request(url, envelope, timeout) as response:
             final = urllib.parse.urlparse(response.geturl())
-            if final.scheme != "https" or final.hostname not in (ALLOWED_ENTRY_HOST, ALLOWED_REDIRECT_HOST):
+            if final.scheme != "https" or final.hostname not in (ALLOWED_ENTRY_HOST, ALLOWED_REDIRECT_HOST) or final.port not in (None, 443):
                 raise RuntimeError("RESPONSE_HOST_REJECTED")
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
