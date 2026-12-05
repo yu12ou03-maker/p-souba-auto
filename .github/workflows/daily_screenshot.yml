@@ -110,4 +110,5 @@ jobs:
           VER2_STAGING_GAS_URL: ${{ secrets.VER2_STAGING_GAS_URL }}
           VER2_HMAC_SECRET: ${{ secrets.VER2_HMAC_SECRET }}
           VER2_ALLOWED_SOURCE_ID: ${{ vars.VER2_ALLOWED_SOURCE_ID }}
+          VER2_STAGING_DEPLOYMENT_ID: ${{ vars.VER2_STAGING_DEPLOYMENT_ID }}
         run: python ver2_writer_smoke.py
