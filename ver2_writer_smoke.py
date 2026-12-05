@@ -108,14 +108,19 @@ def discard_response(url, envelope):
 
 
 def send_reconcile(url, envelope):
-    # One original request and at most one identical replay. Never create a new
-    # request ID or nonce after an unknown outcome.
-    try:
-        return post(url, envelope)
-    except RuntimeError as exc:
-        if str(exc) not in ("HTTP_OUTCOME_UNKNOWN", "HTTP_SERVER_ERROR"):
-            raise
-        return post(url, envelope)
+    # Bounded identical replays only; never mint a new request ID or nonce.
+    for attempt in range(3):
+        try:
+            result = post(url, envelope)
+        except RuntimeError as exc:
+            if str(exc) not in ("HTTP_OUTCOME_UNKNOWN", "HTTP_SERVER_ERROR") or attempt == 2:
+                raise
+            continue
+        if result.get("status") == "rejected" and result.get("code") == "WRITER_BUSY" and attempt < 2:
+            time.sleep(1)
+            continue
+        return result
+    raise RuntimeError("RECONCILIATION_RETRY_EXHAUSTED")
 
 
 def main():
