@@ -61,12 +61,15 @@ def signed(secret, source, records, request_id, nonce):
             "request_id": request_id, "records": records, "signature": sig}
 
 
-def post(url, envelope, timeout=25):
+def _request(url, envelope, timeout=25):
     data = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-    opener = urllib.request.build_opener(SafeRedirect())
+    return urllib.request.build_opener(SafeRedirect()).open(req, timeout=timeout)
+
+
+def post(url, envelope, timeout=25):
     try:
-        with opener.open(req, timeout=timeout) as response:
+        with _request(url, envelope, timeout) as response:
             final = urllib.parse.urlparse(response.geturl())
             if final.scheme != "https" or final.hostname not in (ALLOWED_ENTRY_HOST, ALLOWED_REDIRECT_HOST):
                 raise RuntimeError("RESPONSE_HOST_REJECTED")
@@ -86,6 +89,22 @@ def post(url, envelope, timeout=25):
     if not isinstance(result, dict) or result.get("status") not in ("ok", "rejected"):
         raise RuntimeError("RESPONSE_INVALID")
     return result
+
+
+def discard_response(url, envelope):
+    """Send once but deliberately discard the body, simulating a lost response."""
+    try:
+        with _request(url, envelope) as response:
+            final = urllib.parse.urlparse(response.geturl())
+            if final.scheme != "https" or final.hostname not in (ALLOWED_ENTRY_HOST, ALLOWED_REDIRECT_HOST):
+                raise RuntimeError("RESPONSE_HOST_REJECTED")
+            response.close()
+    except urllib.error.HTTPError as exc:
+        if exc.code >= 500:
+            return
+        raise RuntimeError("HTTP_REJECTED") from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return
 
 
 def send_reconcile(url, envelope):
@@ -135,17 +154,15 @@ def main():
     if codes != ["DUPLICATE_VERIFIED", "VERIFIED"]:
         raise RuntimeError("CONCURRENCY_OR_READBACK_ASSERTION_FAILED")
 
-    # Discard the caller's first acknowledged result to model an unknown client
-    # outcome, then resend the identical envelope and require duplicate proof.
-    first = send_reconcile(url, valid)
-    if first.get("code") not in ("VERIFIED", "DUPLICATE_VERIFIED"):
-        raise RuntimeError("INITIAL_SAVE_ASSERTION_FAILED")
+    # The first call succeeds at the server, but this client discards the body.
+    # Reconcile using the identical request and require the server's duplicate proof.
+    discard_response(url, valid)
     recovered = send_reconcile(url, valid)
     if recovered.get("status") != "ok" or recovered.get("code") != "DUPLICATE_VERIFIED":
         raise RuntimeError("UNKNOWN_OUTCOME_RECONCILIATION_FAILED")
 
     print(json.dumps({"status": "PASS", "auth_rejection": "PASS", "batch": 2,
-                      "parallel_idempotency": "PASS", "replay_reconciliation": "PASS",
+                      "parallel_idempotency": "PASS", "discarded_response_reconciliation": "PASS",
                       "server_readback": "PASS"}, separators=(",", ":")))
 
 
