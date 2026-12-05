@@ -16,6 +16,10 @@ on:
         description: '撮影・ローカルOCR・検証のみ（Drive更新なし）'
         type: boolean
         default: true
+      writer_smoke:
+        description: '隔離GASへの合成データHTTP検証のみ（相場取得なし）'
+        type: boolean
+        default: false
   push:
     branches: [main, codex/souba-gemini-repair, codex/souba-schedule-recovery-20261102, codex/independent-souba-trigger-20261103]
     paths:
@@ -43,7 +47,7 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_schedule_guard.py' -v
           node tests/test_independent_trigger.cjs
   take-screenshot:
-    if: github.event_name != 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'push' && github.ref == 'refs/heads/main' && inputs.writer_smoke != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -92,4 +96,19 @@ jobs:
           path: diagnostics/
           if-no-files-found: ignore
           retention-days: 3
-
+  writer-smoke:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.writer_smoke == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 隔離GASへ合成データのみ送信
+        env:
+          VER2_STAGING_GAS_URL: ${{ secrets.VER2_STAGING_GAS_URL }}
+          VER2_HMAC_SECRET: ${{ secrets.VER2_HMAC_SECRET }}
+          VER2_ALLOWED_SOURCE_ID: ${{ vars.VER2_ALLOWED_SOURCE_ID }}
+          VER2_STAGING_DEPLOYMENT_ID: ${{ vars.VER2_STAGING_DEPLOYMENT_ID }}
+        run: python ver2_writer_smoke.py
