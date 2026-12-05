@@ -44,12 +44,13 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def validate_url(url):
+def validate_url(url, expected_deployment_id):
     p = urllib.parse.urlparse(url)
-    if (p.scheme != "https" or p.hostname != ALLOWED_ENTRY_HOST or p.port not in (None, 443)
-            or not p.path.startswith("/macros/s/") or not p.path.endswith("/exec")
-            or p.query or p.fragment or p.username or p.password):
-        raise ValueError("WRITER_URL_REJECTED")
+    expected_path = f"/macros/s/{expected_deployment_id}/exec"
+    if (not re.fullmatch(r"[A-Za-z0-9_-]{20,150}", expected_deployment_id)
+            or p.scheme != "https" or p.hostname != ALLOWED_ENTRY_HOST or p.port not in (None, 443)
+            or p.path != expected_path or p.query or p.fragment or p.username or p.password):
+        raise ValueError("WRITER_URL_OR_DEPLOYMENT_MISMATCH")
 
 
 def signed(secret, source, records, request_id, nonce):
@@ -127,11 +128,12 @@ def main():
     url = os.environ.get("VER2_STAGING_GAS_URL", "")
     secret = os.environ.get("VER2_HMAC_SECRET", "")
     source = os.environ.get("VER2_ALLOWED_SOURCE_ID", "")
+    deployment_id = os.environ.get("VER2_STAGING_DEPLOYMENT_ID", "")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
-    if not url or len(secret.encode("utf-8")) < 32 or not source or not run_id:
+    if not url or len(secret.encode("utf-8")) < 32 or not source or not run_id or not deployment_id:
         raise RuntimeError("SMOKE_CONFIG_MISSING")
-    validate_url(url)
+    validate_url(url, deployment_id)
     request_id = f"smoke_{run_id}_{attempt}"
     nonce = f"nonce_{run_id}_{attempt}"
     if not REQUEST_RE.fullmatch(request_id) or not NONCE_RE.fullmatch(nonce):
@@ -150,21 +152,29 @@ def main():
     if denied.get("status") != "rejected" or denied.get("code") != "AUTHENTICATION_FAILED":
         raise RuntimeError("AUTH_REJECTION_ASSERTION_FAILED")
 
-    # Two simultaneous deliveries of the same stable request prove lock +
-    # idempotency behavior. A busy response is reconciled with the same envelope.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(send_reconcile, url, valid) for _ in range(2)]
-        results = [f.result() for f in futures]
-    codes = sorted(r.get("code", "") for r in results)
-    if codes != ["DUPLICATE_VERIFIED", "VERIFIED"]:
-        raise RuntimeError("CONCURRENCY_OR_READBACK_ASSERTION_FAILED")
-
-    # The first call succeeds at the server, but this client discards the body.
-    # Reconcile using the identical request and require the server's duplicate proof.
+    # First valid save has its response body deliberately discarded. Reconcile
+    # the same request and require the writer's verified duplicate response.
     discard_response(url, valid)
     recovered = send_reconcile(url, valid)
     if recovered.get("status") != "ok" or recovered.get("code") != "DUPLICATE_VERIFIED":
         raise RuntimeError("UNKNOWN_OUTCOME_RECONCILIATION_FAILED")
+
+    # A separate new synthetic batch is sent twice concurrently.
+    concurrent_id = f"parallel_{run_id}_{attempt}"
+    concurrent_nonce = f"parallel_nonce_{run_id}_{attempt}"
+    concurrent_records = [
+        {"business_key": f"smoke:actions:{run_id}:parallel:a", "record_type": "web",
+         "payload": {"fixture": "synthetic", "item": "parallel-a"}},
+        {"business_key": f"smoke:actions:{run_id}:parallel:b", "record_type": "web",
+         "payload": {"fixture": "synthetic", "item": "parallel-b"}},
+    ]
+    concurrent_request = signed(secret, source, concurrent_records, concurrent_id, concurrent_nonce)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(send_reconcile, url, concurrent_request) for _ in range(2)]
+        results = [f.result() for f in futures]
+    codes = sorted(r.get("code", "") for r in results)
+    if codes != ["DUPLICATE_VERIFIED", "VERIFIED"]:
+        raise RuntimeError("CONCURRENCY_ASSERTION_FAILED")
 
     print(json.dumps({"status": "PASS", "auth_rejection": "PASS", "batch": 2,
                       "parallel_idempotency": "PASS", "discarded_response_reconciliation": "PASS",
