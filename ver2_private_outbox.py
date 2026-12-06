@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-from ver2_writer_smoke import send_reconcile, signed, validate_url
+from ver2_writer_smoke import SafeHttpFailure, send_reconcile, signed, validate_url
 
 REPO = "yu12ou03-maker/pachinko-monitor"
 BRANCH = "ver2-outbox"
@@ -37,6 +37,7 @@ class SafeFailure(Exception):
 
 
 TRACE = []
+CURRENT_STAGE = "startup"
 REPO_ACCESS = {}
 RULESET_STATUS = {"state": "NOT_CHECKED"}
 
@@ -345,9 +346,12 @@ def restore(token: str, record_id: str, run_id: str, attempt: str):
     if not ID_RE.fullmatch(record_id):
         raise SafeFailure("OUTBOX_ID_INVALID")
     path = f".ver2-outbox/pending/{record_id}.json"
+    global CURRENT_STAGE
+    CURRENT_STAGE = "restore_outbox_record_get"
     raw = read_file(token, path)
     if raw is None:
         raise SafeFailure("OUTBOX_RECORD_NOT_FOUND")
+    CURRENT_STAGE = "restore_record_parse"
     try:
         saved = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -361,6 +365,7 @@ def restore(token: str, record_id: str, run_id: str, attempt: str):
             or not isinstance(payload, dict) or payload.get("fixture") != "synthetic"):
         raise SafeFailure("OUTBOX_SYNTHETIC_SCHEMA_REJECTED")
 
+    CURRENT_STAGE = "restore_record_validate"
     url = os.environ.get("VER2_STAGING_GAS_URL", "")
     hmac_secret = os.environ.get("VER2_HMAC_SECRET", "")
     source = os.environ.get("VER2_ALLOWED_SOURCE_ID", "")
@@ -374,7 +379,9 @@ def restore(token: str, record_id: str, run_id: str, attempt: str):
     request_id = f"restore_{run_id}_{attempt}"
     nonce = f"restore_nonce_{run_id}_{attempt}"
     envelope = signed(hmac_secret, source, [record], request_id, nonce)
+    CURRENT_STAGE = "restore_staging_gas_post"
     result = send_reconcile(url, envelope)
+    CURRENT_STAGE = "restore_staging_response_validate"
     if result.get("status") != "ok" or result.get("code") not in ("VERIFIED", "DUPLICATE_VERIFIED"):
         raise SafeFailure("STAGING_RESTORE_NOT_VERIFIED")
     receipt = {
@@ -387,6 +394,7 @@ def restore(token: str, record_id: str, run_id: str, attempt: str):
     }
     receipt_raw = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
     receipt_path = f".ver2-outbox/receipts/{record_id}.json"
+    CURRENT_STAGE = "restore_receipt_get"
     existing_receipt = read_file(token, receipt_path)
     if existing_receipt is not None:
         try:
@@ -398,7 +406,9 @@ def restore(token: str, record_id: str, run_id: str, attempt: str):
             raise SafeFailure("OUTBOX_RECEIPT_CONFLICT")
         receipt_status = "ALREADY_PRESENT"
     else:
+        CURRENT_STAGE = "restore_receipt_put"
         receipt_status = put_immutable(token, receipt_path, receipt_raw, "Record synthetic outbox restore receipt")
+    CURRENT_STAGE = "restore_complete"
     return result["code"], receipt_status
 
 
@@ -414,17 +424,21 @@ def main():
     mode = os.environ.get("OUTBOX_ACTION", "")
     if not token or len(token) < 20 or mode not in ("backup", "restore"):
         raise SafeFailure("OUTBOX_CONFIG_MISSING")
+    global CURRENT_STAGE
+    CURRENT_STAGE = "github_repository_verify"
     metadata = ensure_private_target(token)
     if EXPIRY == "NOT_REPORTED":
         print("token_expiry=NOT_REPORTED")
     else:
         print("token_expiry=" + EXPIRY)
+    CURRENT_STAGE = "github_branch_verify"
     ensure_branch(token, metadata.get("default_branch", "main"))
     print(json.dumps({"diagnostic": "repository_access", "permissions": REPO_ACCESS}, separators=(",", ":")))
     probe_rulesets(token)
     run_id = os.environ.get("GITHUB_RUN_ID", "")
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
     if mode == "backup":
+        CURRENT_STAGE = "backup_record_create"
         record_id, raw = make_backup(run_id, attempt)
         path = f".ver2-outbox/pending/{record_id}.json"
         status = put_immutable(token, path, raw, "Store synthetic Ver.2 outbox test record")
@@ -460,12 +474,31 @@ if __name__ == "__main__":
                           "repository_access": REPO_ACCESS, "request_trace": TRACE,
                           "rulesets": RULESET_STATUS}, separators=(",", ":")), file=sys.stderr)
         sys.exit(1)
+    except SafeHttpFailure as exc:
+        print(json.dumps({"status": "FAIL", "code": exc.code, "stage": CURRENT_STAGE,
+                          "method": "POST", "http_status": exc.http_status or "NOT_REPORTED",
+                          "token_expiry": EXPIRY, "repository_access": REPO_ACCESS,
+                          "request_trace": TRACE, "rulesets": RULESET_STATUS},
+                         separators=(",", ":")), file=sys.stderr)
+        sys.exit(1)
     except SafeFailure as exc:
-        print(json.dumps({"status": "FAIL", "code": exc.code, "token_expiry": EXPIRY,
+        print(json.dumps({"status": "FAIL", "code": exc.code, "stage": CURRENT_STAGE,
+                          "token_expiry": EXPIRY, "repository_access": REPO_ACCESS,
+                          "request_trace": TRACE, "rulesets": RULESET_STATUS},
+                         separators=(",", ":")), file=sys.stderr)
+        sys.exit(1)
+    except Exception as exc:
+        # Never emit exception messages, request objects, headers, or payloads.
+        name = type(exc).__name__
+        allowed = {"AttributeError", "KeyError", "TypeError", "ValueError", "OSError",
+                   "TimeoutError", "UnicodeDecodeError", "RuntimeError"}
+        safe_class = name if name in allowed else "OTHER"
+        safe_code = getattr(exc, "code", None)
+        if not isinstance(safe_code, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", safe_code):
+            safe_code = "NOT_CLASSIFIED"
+        print(json.dumps({"status": "FAIL", "code": "UNEXPECTED_FAILURE",
+                          "stage": CURRENT_STAGE, "exception_class": safe_class,
+                          "safe_error_code": safe_code, "token_expiry": EXPIRY,
                           "repository_access": REPO_ACCESS, "request_trace": TRACE,
                           "rulesets": RULESET_STATUS}, separators=(",", ":")), file=sys.stderr)
-        sys.exit(1)
-    except Exception:
-        # Do not expose exception strings, request objects, headers, or payloads.
-        print(json.dumps({"status": "FAIL", "code": "UNEXPECTED_FAILURE", "token_expiry": EXPIRY}, separators=(",", ":")), file=sys.stderr)
         sys.exit(1)
