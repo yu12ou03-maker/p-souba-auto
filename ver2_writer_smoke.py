@@ -21,6 +21,14 @@ import urllib.parse
 import urllib.request
 
 MAX_RESPONSE_BYTES = 4096
+
+class SafeHttpFailure(RuntimeError):
+    def __init__(self, code: str, http_status: int | None = None):
+        super().__init__(code)
+        self.code = code
+        self.http_status = http_status
+
+
 ALLOWED_ENTRY_HOST = "script.google.com"
 ALLOWED_REDIRECT_HOST = "script.googleusercontent.com"
 NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
@@ -76,9 +84,10 @@ def post(url, envelope, timeout=25):
                 raise RuntimeError("RESPONSE_HOST_REJECTED")
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        if exc.code >= 500:
-            raise RuntimeError("HTTP_SERVER_ERROR") from None
-        raise RuntimeError("HTTP_REJECTED") from None
+        status = int(exc.code) if isinstance(exc.code, int) and 100 <= exc.code <= 599 else None
+        if status is not None and status >= 500:
+            raise SafeHttpFailure("HTTP_SERVER_ERROR", status) from None
+        raise SafeHttpFailure("HTTP_REJECTED", status) from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise RuntimeError("HTTP_OUTCOME_UNKNOWN") from None
     if len(raw) > MAX_RESPONSE_BYTES:
