@@ -46,8 +46,19 @@ def _trace(method: str, stage: str, status: int):
         TRACE.append({"method": method, "stage": stage, "http_status": status})
 
 
+def _header(headers, name: str, default: str = ""):
+    value = headers.get(name, default) if hasattr(headers, "get") else default
+    if value != default:
+        return value
+    if hasattr(headers, "items"):
+        for key, item in headers.items():
+            if str(key).lower() == name.lower():
+                return item
+    return default
+
+
 def _permission_hint(headers):
-    value = headers.get("x-accepted-github-permissions", "")
+    value = _header(headers, "x-accepted-github-permissions", "")
     if not value or len(value) > 200 or not re.fullmatch(r"[A-Za-z0-9_=, .:/-]+", value):
         return "NOT_REPORTED"
     return value
@@ -84,10 +95,10 @@ class APIError(Exception):
         self.method = method
         self.reason = _safe_refusal_reason(body)
         self.accepted_permissions = _permission_hint(headers)
-        expiry = (headers.get("github-authentication-token-expired", "")
-                  or headers.get("github-authentication-token-expiration", ""))
+        expiry = (_header(headers, "github-authentication-token-expired", "")
+                  or _header(headers, "github-authentication-token-expiration", ""))
         self.expiry = expiry if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", expiry) else "NOT_REPORTED"
-        self.rate_limited = headers.get("x-ratelimit-remaining") == "0"
+        self.rate_limited = _header(headers, "x-ratelimit-remaining", "") == "0"
         super().__init__("GITHUB_API_ERROR")
 
 
@@ -121,8 +132,8 @@ def api_stage(path: str, method: str = "", phase: str = ""):
 
 def _note_expiry(headers):
     global EXPIRY
-    value = (headers.get("github-authentication-token-expired", "")
-             or headers.get("github-authentication-token-expiration", ""))
+    value = (_header(headers, "github-authentication-token-expired", "")
+             or _header(headers, "github-authentication-token-expiration", ""))
     if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value):
         EXPIRY = value
 
