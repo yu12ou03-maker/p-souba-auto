@@ -38,5 +38,25 @@ class OutboxUnitTests(unittest.TestCase):
         self.assertEqual(outbox.api_stage("/repos/yu12ou03-maker/pachinko-monitor/contents/x"), "contents_read_or_write")
 
 
+    def test_api_stage_separates_contents_operations(self):
+        path = "/repos/yu12ou03-maker/pachinko-monitor/contents/.ver2-outbox/pending/test.json"
+        self.assertEqual(outbox.api_stage(path, "GET", "contents_prewrite_read"), "contents_prewrite_read")
+        self.assertEqual(outbox.api_stage(path, "PUT", "contents_write"), "contents_write")
+        self.assertEqual(outbox.api_stage(path, "GET", "contents_postwrite_read"), "contents_postwrite_read")
+
+    def test_403_diagnostic_is_safe_and_actionable(self):
+        headers = {"X-Accepted-GitHub-Permissions": "contents=write"}
+        body = b'{"message":"Resource not accessible by personal access token"}'
+        error = outbox.APIError(403, headers, "contents_write", "PUT", body)
+        self.assertEqual(error.status, 403)
+        self.assertEqual(error.stage, "contents_write")
+        self.assertEqual(error.method, "PUT")
+        self.assertEqual(error.accepted_permissions, "contents=write")
+        self.assertEqual(error.reason, "PERSONAL_ACCESS_TOKEN_PERMISSION_REQUIRED")
+        opaque = outbox.APIError(403, {}, "contents_write", "PUT", b'{"message":"private diagnostic text"}')
+        self.assertEqual(opaque.reason, "GITHUB_API_REASON_UNCLASSIFIED")
+        self.assertNotIn("private diagnostic text", opaque.reason)
+
+
 if __name__ == "__main__":
     unittest.main()
