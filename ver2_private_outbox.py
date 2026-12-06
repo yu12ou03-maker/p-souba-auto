@@ -36,10 +36,54 @@ class SafeFailure(Exception):
         self.code = code
 
 
+TRACE = []
+REPO_ACCESS = {}
+RULESET_STATUS = {"state": "NOT_CHECKED"}
+
+
+def _trace(method: str, stage: str, status: int):
+    if len(TRACE) < 24:
+        TRACE.append({"method": method, "stage": stage, "http_status": status})
+
+
+def _permission_hint(headers):
+    value = headers.get("x-accepted-github-permissions", "")
+    if not value or len(value) > 200 or not re.fullmatch(r"[A-Za-z0-9_=, .:/-]+", value):
+        return "NOT_REPORTED"
+    return value
+
+
+def _safe_refusal_reason(raw_body: bytes):
+    try:
+        body = json.loads(raw_body[:4096].decode("utf-8"))
+        message = body.get("message", "") if isinstance(body, dict) else ""
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        message = ""
+    if not isinstance(message, str):
+        message = ""
+    folded = message.casefold()
+    if "upgrade to github pro" in folded:
+        return "GITHUB_PLAN_RESTRICTION"
+    if "resource not accessible by personal access token" in folded:
+        return "PERSONAL_ACCESS_TOKEN_PERMISSION_REQUIRED"
+    if "resource not accessible by integration" in folded:
+        return "INTEGRATION_PERMISSION_REQUIRED"
+    if "must have admin rights to repository" in folded:
+        return "REPOSITORY_ADMIN_PERMISSION_REQUIRED"
+    if "write access to this repository" in folded or "push access" in folded:
+        return "REPOSITORY_WRITE_PERMISSION_REQUIRED"
+    if "not found" in folded:
+        return "RESOURCE_NOT_FOUND"
+    return "GITHUB_API_REASON_UNCLASSIFIED"
+
+
 class APIError(Exception):
-    def __init__(self, status: int, headers, stage: str):
+    def __init__(self, status: int, headers, stage: str, method: str, body: bytes):
         self.status = status
         self.stage = stage
+        self.method = method
+        self.reason = _safe_refusal_reason(body)
+        self.accepted_permissions = _permission_hint(headers)
         expiry = (headers.get("github-authentication-token-expired", "")
                   or headers.get("github-authentication-token-expiration", ""))
         self.expiry = expiry if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", expiry) else "NOT_REPORTED"
@@ -57,15 +101,21 @@ class SafeAPIRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def api_stage(path: str):
+def api_stage(path: str, method: str = "", phase: str = ""):
+    if phase:
+        return phase
     if path == f"/repos/{REPO}":
-        return "repo_metadata"
+        return "repo_metadata_read"
+    if "/rulesets" in path:
+        return "rulesets_read"
     if "/git/refs" in path:
         return "branch_create"
     if "/git/ref/heads/" in path:
         return "branch_read"
     if "/contents/" in path:
-        return "contents_read_or_write"
+        if not method:
+            return "contents_read_or_write"
+        return "contents_read" if method == "GET" else "contents_write"
     return "repository_api"
 
 
@@ -77,11 +127,12 @@ def _note_expiry(headers):
         EXPIRY = value
 
 
-def api(method: str, path: str, token: str, body=None):
+def api(method: str, path: str, token: str, body=None, stage: str = ""):
     if (method not in ("GET", "POST", "PUT")
             or not (path == f"/repos/{REPO}" or path.startswith(f"/repos/{REPO}/")) or "#" in path
             or ("?" in path and not re.fullmatch(r"/repos/[^?]+\?ref=[A-Za-z0-9_./-]+", path))):
         raise SafeFailure("API_PATH_REJECTED")
+    stage = api_stage(path, method, stage)
     raw_body = None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(API + path, data=raw_body, method=method, headers={
         "Accept": "application/vnd.github+json",
@@ -94,9 +145,12 @@ def api(method: str, path: str, token: str, body=None):
         with urllib.request.build_opener(SafeAPIRedirect()).open(req, timeout=20) as response:
             _note_expiry(response.headers)
             data = response.read(MAX_API_RESPONSE + 1)
+            _trace(method, stage, response.status)
     except urllib.error.HTTPError as exc:
         _note_expiry(exc.headers)
-        raise APIError(exc.code, exc.headers, api_stage(path)) from None
+        error_body = exc.read(MAX_API_RESPONSE + 1)
+        _trace(method, stage, exc.code)
+        raise APIError(exc.code, exc.headers, stage, method, error_body) from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise SafeFailure("GITHUB_NETWORK_OUTCOME_UNKNOWN") from None
     if len(data) > MAX_API_RESPONSE:
@@ -126,10 +180,12 @@ def repo_path(suffix: str):
 
 
 def ensure_private_target(token: str):
-    data = api("GET", repo_path(""), token)
+    global REPO_ACCESS
+    data = api("GET", repo_path(""), token, stage="repo_metadata_read")
     if data.get("full_name", "").lower() != REPO.lower() or data.get("private") is not True:
         raise SafeFailure("TARGET_REPO_NOT_PRIVATE_OR_MISMATCH")
     perms = data.get("permissions") or {}
+    REPO_ACCESS = {key: bool(perms.get(key)) for key in ("admin", "maintain", "push", "triage", "pull") if key in perms}
     if perms.get("push") is not True:
         raise SafeFailure("TARGET_REPO_CONTENTS_WRITE_UNCONFIRMED")
     return data
@@ -138,32 +194,32 @@ def ensure_private_target(token: str):
 def ensure_branch(token: str, default_branch: str):
     refpath = repo_path("git/ref/heads/" + urllib.parse.quote(BRANCH, safe=""))
     try:
-        api("GET", refpath, token)
+        api("GET", refpath, token, stage="branch_read")
         return
     except APIError as exc:
         if exc.status != 404:
             raise
-    base = api("GET", repo_path("git/ref/heads/" + urllib.parse.quote(default_branch, safe="")), token)
+    base = api("GET", repo_path("git/ref/heads/" + urllib.parse.quote(default_branch, safe="")), token, stage="branch_read")
     sha = base.get("object", {}).get("sha", "")
     if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
         raise SafeFailure("DEFAULT_BRANCH_REF_INVALID")
     try:
         api("POST", repo_path("git/refs"), token,
-            {"ref": "refs/heads/" + BRANCH, "sha": sha})
+            {"ref": "refs/heads/" + BRANCH, "sha": sha}, stage="branch_create")
     except APIError as exc:
         # A concurrent first run may create the same fixed data branch.
         if exc.status != 422:
             raise
-        api("GET", refpath, token)
+        api("GET", refpath, token, stage="branch_read")
 
 
 def contents_path(path: str):
     return repo_path("contents/" + urllib.parse.quote(path, safe="/"))
 
 
-def read_file(token: str, path: str):
+def read_file(token: str, path: str, stage: str = "contents_read"):
     try:
-        data = api("GET", contents_path(path) + "?ref=" + urllib.parse.quote(BRANCH, safe=""), token)
+        data = api("GET", contents_path(path) + "?ref=" + urllib.parse.quote(BRANCH, safe=""), token, stage=stage)
     except APIError as exc:
         if exc.status == 404:
             return None
@@ -185,7 +241,7 @@ def put_immutable(token: str, path: str, content: bytes, message: str):
     urlpath = contents_path(path)
     for attempt in range(3):
         try:
-            existing = read_file(token, path)
+            existing = read_file(token, path, stage="contents_prewrite_read")
             if existing is not None:
                 if hashlib.sha256(existing).digest() == hashlib.sha256(content).digest():
                     return "ALREADY_PRESENT"
@@ -194,28 +250,24 @@ def put_immutable(token: str, path: str, content: bytes, message: str):
                 "message": message,
                 "content": base64.b64encode(content).decode("ascii"),
                 "branch": BRANCH,
-            })
+            }, stage="contents_write")
             # Verify persistence via a fresh GET, not only the write response.
-            reread = read_file(token, path)
+            reread = read_file(token, path, stage="contents_postwrite_read")
             if reread is not None and hashlib.sha256(reread).digest() == hashlib.sha256(content).digest():
                 return "WRITTEN_AND_READ_BACK"
         except APIError as exc:
             if exc.status == 422:
-                reread = read_file(token, path)
+                reread = read_file(token, path, stage="contents_conflict_readback")
                 if reread is not None and hashlib.sha256(reread).digest() == hashlib.sha256(content).digest():
                     return "WRITTEN_AND_READ_BACK"
-                raise SafeFailure(api_code(exc)) from None
             if exc.status < 500 or attempt == 2:
-                raise SafeFailure(api_code(exc)) from None
+                raise
         except SafeFailure as exc:
             if exc.code != "GITHUB_NETWORK_OUTCOME_UNKNOWN" or attempt == 2:
                 raise
-        except APIError:
-            raise
         if attempt < 2:
             time.sleep(attempt + 1)
     raise SafeFailure("OUTBOX_RECONCILIATION_EXHAUSTED")
-
 
 def make_backup(run_id: str, attempt: str):
     if not re.fullmatch(r"\d{1,20}", run_id) or not re.fullmatch(r"\d{1,4}", attempt):
@@ -237,6 +289,21 @@ def make_backup(run_id: str, attempt: str):
     }
     raw = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return record_id, raw
+
+
+def probe_rulesets(token: str):
+    global RULESET_STATUS
+    try:
+        rulesets = api("GET", repo_path("rulesets"), token, stage="rulesets_read")
+        RULESET_STATUS = {"state": "READ", "count": len(rulesets) if isinstance(rulesets, list) else "INVALID"}
+    except APIError as exc:
+        RULESET_STATUS = {
+            "state": "BLOCKED",
+            "http_status": exc.status,
+            "reason": exc.reason,
+            "accepted_permissions": exc.accepted_permissions,
+        }
+    print(json.dumps({"diagnostic": "rulesets", **RULESET_STATUS}, separators=(",", ":")))
 
 
 def choose_pending(token: str):
@@ -342,6 +409,8 @@ def main():
     else:
         print("token_expiry=" + EXPIRY)
     ensure_branch(token, metadata.get("default_branch", "main"))
+    print(json.dumps({"diagnostic": "repository_access", "permissions": REPO_ACCESS}, separators=(",", ":")))
+    probe_rulesets(token)
     run_id = os.environ.get("GITHUB_RUN_ID", "")
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
     if mode == "backup":
@@ -353,7 +422,8 @@ def main():
             raise SafeFailure("OUTBOX_POSTWRITE_READBACK_MISMATCH")
         write_output("record_id", record_id)
         print(json.dumps({"status": "PASS", "operation": "synthetic_backup", "record_id": record_id,
-                          "private_target": "verified", "write_readback": "PASS", "record": status}, separators=(",", ":")))
+                          "private_target": "verified", "write_readback": "PASS", "record": status,
+                          "request_trace": TRACE}, separators=(",", ":")))
         return
     record_id = os.environ.get("OUTBOX_RECORD_ID", "").strip()
     if not record_id:
@@ -371,11 +441,18 @@ if __name__ == "__main__":
         main()
     except APIError as exc:
         code = api_code(exc)
-        print(json.dumps({"status": "FAIL", "code": code, "stage": exc.stage, "token_expiry": exc.expiry,
-                          "rate_limited": exc.rate_limited if exc.status == 403 else "unknown"}, separators=(",", ":")), file=sys.stderr)
+        print(json.dumps({"status": "FAIL", "code": code, "stage": exc.stage, "method": exc.method,
+                          "http_status": exc.status, "reason": exc.reason,
+                          "accepted_permissions": exc.accepted_permissions,
+                          "token_expiry": exc.expiry,
+                          "rate_limited": exc.rate_limited if exc.status == 403 else "unknown",
+                          "repository_access": REPO_ACCESS, "request_trace": TRACE,
+                          "rulesets": RULESET_STATUS}, separators=(",", ":")), file=sys.stderr)
         sys.exit(1)
     except SafeFailure as exc:
-        print(json.dumps({"status": "FAIL", "code": exc.code, "token_expiry": EXPIRY}, separators=(",", ":")), file=sys.stderr)
+        print(json.dumps({"status": "FAIL", "code": exc.code, "token_expiry": EXPIRY,
+                          "repository_access": REPO_ACCESS, "request_trace": TRACE,
+                          "rulesets": RULESET_STATUS}, separators=(",", ":")), file=sys.stderr)
         sys.exit(1)
     except Exception:
         # Do not expose exception strings, request objects, headers, or payloads.
