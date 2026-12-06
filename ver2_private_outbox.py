@@ -37,8 +37,9 @@ class SafeFailure(Exception):
 
 
 class APIError(Exception):
-    def __init__(self, status: int, headers):
+    def __init__(self, status: int, headers, stage: str):
         self.status = status
+        self.stage = stage
         expiry = (headers.get("github-authentication-token-expired", "")
                   or headers.get("github-authentication-token-expiration", ""))
         self.expiry = expiry if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", expiry) else "NOT_REPORTED"
@@ -54,6 +55,18 @@ class SafeAPIRedirect(urllib.request.HTTPRedirectHandler):
                 or not (parsed.path == f"/repos/{REPO}" or parsed.path.startswith(f"/repos/{REPO}/"))):
             raise SafeFailure("GITHUB_REDIRECT_REJECTED")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def api_stage(path: str):
+    if path == f"/repos/{REPO}":
+        return "repo_metadata"
+    if "/git/refs" in path:
+        return "branch_create"
+    if "/git/ref/heads/" in path:
+        return "branch_read"
+    if "/contents/" in path:
+        return "contents_read_or_write"
+    return "repository_api"
 
 
 def _note_expiry(headers):
@@ -83,7 +96,7 @@ def api(method: str, path: str, token: str, body=None):
             data = response.read(MAX_API_RESPONSE + 1)
     except urllib.error.HTTPError as exc:
         _note_expiry(exc.headers)
-        raise APIError(exc.code, exc.headers) from None
+        raise APIError(exc.code, exc.headers, api_stage(path)) from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise SafeFailure("GITHUB_NETWORK_OUTCOME_UNKNOWN") from None
     if len(data) > MAX_API_RESPONSE:
@@ -358,7 +371,7 @@ if __name__ == "__main__":
         main()
     except APIError as exc:
         code = api_code(exc)
-        print(json.dumps({"status": "FAIL", "code": code, "token_expiry": exc.expiry,
+        print(json.dumps({"status": "FAIL", "code": code, "stage": exc.stage, "token_expiry": exc.expiry,
                           "rate_limited": exc.rate_limited if exc.status == 403 else "unknown"}, separators=(",", ":")), file=sys.stderr)
         sys.exit(1)
     except SafeFailure as exc:
