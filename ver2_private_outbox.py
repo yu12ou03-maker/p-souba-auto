@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-from ver2_writer_smoke import canonical, send_reconcile, signed, validate_url
+from ver2_writer_smoke import send_reconcile, signed, validate_url
 
 REPO = "yu12ou03-maker/pachinko-monitor"
 BRANCH = "ver2-outbox"
@@ -46,6 +46,16 @@ class APIError(Exception):
         super().__init__("GITHUB_API_ERROR")
 
 
+class SafeAPIRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if (parsed.scheme != "https" or parsed.hostname != "api.github.com"
+                or parsed.port not in (None, 443)
+                or not (parsed.path == f"/repos/{REPO}" or parsed.path.startswith(f"/repos/{REPO}/"))):
+            raise SafeFailure("GITHUB_REDIRECT_REJECTED")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _note_expiry(headers):
     global EXPIRY
     value = (headers.get("github-authentication-token-expired", "")
@@ -55,7 +65,8 @@ def _note_expiry(headers):
 
 
 def api(method: str, path: str, token: str, body=None):
-    if (not path.startswith("/repos/") or "#" in path
+    if (method not in ("GET", "POST", "PUT")
+            or not (path == f"/repos/{REPO}" or path.startswith(f"/repos/{REPO}/")) or "#" in path
             or ("?" in path and not re.fullmatch(r"/repos/[^?]+\?ref=[A-Za-z0-9_./-]+", path))):
         raise SafeFailure("API_PATH_REJECTED")
     raw_body = None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
@@ -67,7 +78,7 @@ def api(method: str, path: str, token: str, body=None):
         **({"Content-Type": "application/json"} if raw_body is not None else {}),
     })
     try:
-        with urllib.request.urlopen(req, timeout=20) as response:
+        with urllib.request.build_opener(SafeAPIRedirect()).open(req, timeout=20) as response:
             _note_expiry(response.headers)
             data = response.read(MAX_API_RESPONSE + 1)
     except urllib.error.HTTPError as exc:
@@ -98,7 +109,7 @@ def api_code(error: APIError):
 
 
 def repo_path(suffix: str):
-    return f"/repos/{REPO}/{suffix.lstrip('/')}"
+    return f"/repos/{REPO}" if not suffix.strip("/") else f"/repos/{REPO}/{suffix.lstrip('/')}"
 
 
 def ensure_private_target(token: str):
