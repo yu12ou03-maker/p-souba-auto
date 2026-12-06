@@ -32,6 +32,11 @@ class OutboxUnitTests(unittest.TestCase):
         self.assertEqual(outbox.REPO, "yu12ou03-maker/pachinko-monitor")
         self.assertEqual(outbox.BRANCH, "ver2-outbox")
 
+    def test_api_stage_is_safe_and_actionable(self):
+        self.assertEqual(outbox.api_stage("/repos/yu12ou03-maker/pachinko-monitor/git/refs"), "branch_create")
+        self.assertEqual(outbox.api_stage("/repos/yu12ou03-maker/pachinko-monitor/git/ref/heads/main"), "branch_read")
+        self.assertEqual(outbox.api_stage("/repos/yu12ou03-maker/pachinko-monitor/contents/x"), "contents_read_or_write")
+
 
 if __name__ == "__main__":
     unittest.main()
