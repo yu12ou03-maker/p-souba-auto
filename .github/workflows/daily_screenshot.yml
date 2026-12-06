@@ -129,7 +129,7 @@ jobs:
           VER2_STAGING_DEPLOYMENT_ID: ${{ vars.VER2_STAGING_DEPLOYMENT_ID }}
         run: python ver2_writer_smoke.py
   private-outbox-smoke:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.outbox_smoke == true && github.actor == github.repository_owner
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/outbox-stage-diagnostics') && inputs.outbox_smoke == true && github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 8
     outputs:
@@ -139,6 +139,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Test private outbox diagnostics
+        run: python -m unittest discover -s tests -p 'test_ver2_private_outbox.py'
       - name: private GitHub退避・隔離Sheet復元（合成データ専用）
         id: outbox
         env:
