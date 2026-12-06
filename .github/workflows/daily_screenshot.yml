@@ -20,6 +20,22 @@ on:
         description: '隔離GASへの合成データHTTP検証のみ（相場取得なし）'
         type: boolean
         default: false
+      outbox_smoke:
+        description: 'private GitHubへの合成データ退避・別実行復元のみ（相場取得なし）'
+        type: boolean
+        default: false
+      outbox_action:
+        description: 'backupは退避、restoreは別実行から隔離Sheetへ復元'
+        type: choice
+        options:
+          - backup
+          - restore
+        default: backup
+      outbox_record_id:
+        description: '空欄なら未復元の最古レコードを自動選択'
+        required: false
+        type: string
+        default: ''
   push:
     branches: [main, codex/souba-gemini-repair, codex/souba-schedule-recovery-20261102, codex/independent-souba-trigger-20261103]
     paths:
@@ -47,7 +63,7 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_schedule_guard.py' -v
           node tests/test_independent_trigger.cjs
   take-screenshot:
-    if: github.event_name != 'push' && github.ref == 'refs/heads/main' && inputs.writer_smoke != true
+    if: github.event_name != 'push' && github.ref == 'refs/heads/main' && inputs.writer_smoke != true && inputs.outbox_smoke != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -97,7 +113,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
   writer-smoke:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.writer_smoke == true
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.writer_smoke == true && inputs.outbox_smoke != true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -112,3 +128,25 @@ jobs:
           VER2_ALLOWED_SOURCE_ID: ${{ vars.VER2_ALLOWED_SOURCE_ID }}
           VER2_STAGING_DEPLOYMENT_ID: ${{ vars.VER2_STAGING_DEPLOYMENT_ID }}
         run: python ver2_writer_smoke.py
+  private-outbox-smoke:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.outbox_smoke == true && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      record_id: ${{ steps.outbox.outputs.record_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: private GitHub退避・隔離Sheet復元（合成データ専用）
+        id: outbox
+        env:
+          VER2_PRIVATE_OUTBOX_TOKEN: ${{ secrets.VER2_PRIVATE_OUTBOX_TOKEN }}
+          VER2_STAGING_GAS_URL: ${{ secrets.VER2_STAGING_GAS_URL }}
+          VER2_HMAC_SECRET: ${{ secrets.VER2_HMAC_SECRET }}
+          VER2_ALLOWED_SOURCE_ID: ${{ vars.VER2_ALLOWED_SOURCE_ID }}
+          VER2_STAGING_DEPLOYMENT_ID: ${{ vars.VER2_STAGING_DEPLOYMENT_ID }}
+          OUTBOX_ACTION: ${{ inputs.outbox_action }}
+          OUTBOX_RECORD_ID: ${{ inputs.outbox_record_id }}
+        run: python ver2_private_outbox.py
