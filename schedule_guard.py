@@ -1,6 +1,8 @@
 """At-most-once collection across scheduled, external/manual and rerun attempts."""
 import json
 import os
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
@@ -45,9 +47,15 @@ def main():
                 'Accept': 'application/vnd.github+json',
                 'X-GitHub-Api-Version': '2022-11-28',
             })
-            # No retries or credential/response logging. API failure stops the job.
-            with urllib.request.urlopen(request, timeout=30) as response:
-                return json.load(response)
+            # Retry only read-only history failures. Never start collection without proof.
+            for attempt in range(2):
+                try:
+                    with urllib.request.urlopen(request, timeout=15) as response:
+                        return json.load(response)
+                except urllib.error.HTTPError as error:
+                    if attempt or error.code not in (502, 503, 504):
+                        raise RuntimeError(f'Unable to confirm collection history: HTTP {error.code}') from None
+                    time.sleep(2)
 
         def pages(path, key):
             values = []
