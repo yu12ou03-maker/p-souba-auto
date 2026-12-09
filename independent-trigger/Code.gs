@@ -3,7 +3,7 @@ const SOUBA = Object.freeze({
   repo: 'yu12ou03-maker/p-souba-auto', workflow: 'daily_screenshot.yml',
   startMinute: 8 * 60 + 55, endMinute: 9 * 60 + 30,
   collectionStep: 'ランキング撮影・ローカルOCR・正常時のみ保存',
-  guardSha: '9b6903604e54f64c6f02849c25cbd4848e3cb3bc', workflowSha: '6e5fa53251812092ec8362500023131e57611702'
+  guardSha: 'dfd935452fa5a6d0647798b71a2224041bd949b6', workflowSha: 'cae7bb674b2496e03f2a1d3440158c0204cd02e7'
 });
 
 function soubaRequest_(path, token, payload) {
