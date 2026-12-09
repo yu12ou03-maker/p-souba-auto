@@ -6,7 +6,7 @@ const SOUBA = Object.freeze({
   guardSha: 'dfd935452fa5a6d0647798b71a2224041bd949b6', workflowSha: 'cae7bb674b2496e03f2a1d3440158c0204cd02e7'
 });
 
-function soubaRequest_(path, token, payload) {
+function soubaRequest_(path, token, payload, repo = SOUBA.repo) {
   const options = {method: payload === undefined ? 'get' : 'post',
     headers: {Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28'}, muteHttpExceptions: true,
@@ -14,7 +14,7 @@ function soubaRequest_(path, token, payload) {
   if (payload !== undefined) {
     options.contentType = 'application/json'; options.payload = JSON.stringify(payload);
   }
-  const response = UrlFetchApp.fetch('https://api.github.com/repos/' + SOUBA.repo + '/' + path, options);
+  const response = UrlFetchApp.fetch('https://api.github.com/repos/' + repo + '/' + path, options);
   const status = response.getResponseCode();
   if (payload !== undefined) {
     if (status !== 204) throw new Error('Dispatch result not confirmed: HTTP ' + status + '; no automatic resend');
@@ -24,10 +24,10 @@ function soubaRequest_(path, token, payload) {
   return JSON.parse(response.getContentText());
 }
 
-function soubaPages_(path, key, token) {
+function soubaPages_(path, key, token, repo = SOUBA.repo) {
   const result = [];
   for (let page = 1; page <= 100; page++) {
-    const data = soubaRequest_(path + '&per_page=100&page=' + page, token)[key];
+    const data = soubaRequest_(path + '&per_page=100&page=' + page, token, undefined, repo)[key];
     if (!Array.isArray(data)) throw new Error('Invalid GitHub history');
     result.push.apply(result, data);
     if (data.length < 100) return result;
@@ -56,7 +56,55 @@ function soubaVerifyMain_(token) {
   });
 }
 
-function soubaWatchdog() { return soubaWatchdogAt_(new Date()); }
+const RECOVERY_REPO = 'yu12ou03-maker/pachinko-monitor';
+const RECOVERY_WORKFLOW = 'ver2-replay.yml';
+const RECOVERY_PATH = 'actions/workflows/' + RECOVERY_WORKFLOW;
+
+function ver2RecoveryAuthCheck_(token) {
+  if (!token) throw new Error('Dedicated GitHub token missing');
+  const pin = soubaRequest_('contents/.github/workflows/' + RECOVERY_WORKFLOW + '?ref=main',
+    token, undefined, RECOVERY_REPO);
+  const workflow = soubaRequest_(RECOVERY_PATH, token, undefined, RECOVERY_REPO);
+  if (pin.sha !== '16fc57e5ca41d3cc2dee85f90431a8294231d07e' || workflow.state !== 'active')
+    throw new Error('Reviewed recovery workflow unavailable');
+  console.log('Recovery workflow read confirmed');
+}
+
+function ver2RecoveryAuthCheck() {
+  ver2RecoveryAuthCheck_(PropertiesService.getScriptProperties().getProperty('SOUBA_GITHUB_TOKEN'));
+}
+
+function ver2RecoveryWatchdogAt_(now) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return 'locked';
+  try {
+    const properties = PropertiesService.getScriptProperties();
+    if (properties.getProperty('SOUBA_ENABLED') !== 'true') return 'disabled';
+    const day = Utilities.formatDate(now, 'Asia/Tokyo', 'yyyy-MM-dd');
+    const key = 'VER2_RECOVERY_DISPATCH_' + day;
+    if (properties.getProperty(key)) return 'already_reserved';
+    const token = properties.getProperty('SOUBA_GITHUB_TOKEN');
+    ver2RecoveryAuthCheck_(token);
+    const runs = soubaPages_(RECOVERY_PATH + '/runs?branch=main&created=' +
+      encodeURIComponent('>=' + day + 'T00:00:00+09:00'), 'workflow_runs', token, RECOVERY_REPO);
+    if (runs.some(run => ['schedule', 'workflow_dispatch'].includes(run.event)))
+      return 'run_already_exists';
+    if (Number(Utilities.formatDate(new Date(), 'Asia/Tokyo', 'HHmm')) >= 945)
+      return 'cutoff';
+    properties.setProperty(key, 'reserved');
+    soubaRequest_(RECOVERY_PATH + '/dispatches', token,
+      {ref: 'main', inputs: {recover_pending: true}}, RECOVERY_REPO);
+    properties.setProperty(key, 'accepted');
+    return 'accepted';
+  } finally { lock.releaseLock(); }
+}
+
+function soubaWatchdog() {
+  const now = new Date();
+  const minute = Number(Utilities.formatDate(now, 'Asia/Tokyo', 'HHmm'));
+  return minute >= 940 && minute < 945
+    ? ver2RecoveryWatchdogAt_(now) : soubaWatchdogAt_(now);
+}
 
 function soubaWatchdogAt_(now) {
   const lock = LockService.getScriptLock();
