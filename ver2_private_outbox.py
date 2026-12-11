@@ -2,7 +2,8 @@
 """Manual, synthetic-only GitHub outbox smoke and isolated GAS restore.
 
 The only remote target is the fixed private repository below. No market data,
-production database, X API, or latest_report.txt is read or written here.
+production database, X API, or Drive latest_report.txt is read or written here.
+An explicit market-access preflight reads an existing private backup and writes only its digest receipt.
 Credentials are environment-only and are never included in output or payloads.
 """
 from __future__ import annotations
@@ -345,6 +346,29 @@ def main():
     run_id = os.environ.get("GITHUB_RUN_ID", "")
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
     if mode == "backup":
+        requested = os.environ.get("OUTBOX_RECORD_ID", "").strip()
+        market_check = re.fullmatch(r"verify-market-(\d{4}-\d{2}-\d{2})", requested)
+        if market_check:
+            day = datetime.fromisoformat(market_check[1]).date()
+            path = f".ver2-outbox/market/{day}/validated_report.txt"
+            report = read_file(token, path)
+            if report is None:
+                raise SafeFailure("MARKET_BACKUP_NOT_FOUND")
+            header = f"【{day:%Y/%m/%d} ".encode("utf-8")
+            if not report.startswith(header):
+                raise SafeFailure("MARKET_BACKUP_DATE_MISMATCH")
+            raw = json.dumps({
+                "day": day.isoformat(),
+                "sha256": hashlib.sha256(report).hexdigest(),
+                "check": "market_backup_read_write",
+            }, sort_keys=True).encode("utf-8")
+            receipt = f".ver2-outbox/market/{day}/auth-check.json"
+            put_immutable(token, receipt, raw, "Confirm runtime market backup access [skip ci]")
+            if read_file(token, receipt) != raw:
+                raise SafeFailure("MARKET_BACKUP_AUTH_READBACK_MISMATCH")
+            print(json.dumps({"status": "PASS", "operation": "market_backup_read_write",
+                              "day": day.isoformat(), "sha256": hashlib.sha256(report).hexdigest()}))
+            return
         record_id, raw = make_backup(run_id, attempt)
         path = f".ver2-outbox/pending/{record_id}.json"
         status = put_immutable(token, path, raw, "Store synthetic Ver.2 outbox test record")
