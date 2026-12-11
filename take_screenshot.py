@@ -667,7 +667,7 @@ def publish_report(report, gas_url):
     LOG.info('GAS保存確認: OK')
 
 
-def save_validated_report(report, directory, gas_url, backup=None):
+def save_validated_report(report, directory, gas_url, backup=None, record_failure=None):
     """Retain the exact POST body and record any ambiguous outcome."""
     receipt = {'sha256': hashlib.sha256(report.encode('utf-8')).hexdigest(),
                'state': 'SAVE_OUTCOME_UNKNOWN'}
@@ -700,6 +700,11 @@ def save_validated_report(report, directory, gas_url, backup=None):
         receipt['state'] = 'SAVE_ACKNOWLEDGED'
     finally:
         receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
+        if record_failure is not None and receipt['state'] == 'SAVE_OUTCOME_UNKNOWN':
+            try:
+                record_failure(report)
+            except Exception as error:
+                LOG.error('永続退避の障害記録に失敗: %s', type(error).__name__)
 
 
 def compare_saved_report(report_path, destination_path):
@@ -782,11 +787,16 @@ def run():
                 LOG.info('検証完了: パチンコ=%d件 パチスロ=%d件', len(data['パチンコ']), len(data['パチスロ']))
                 summary = {'mode': 'dry_run' if args.dry_run else 'publish', 'engine': args.engine, 'models': used_models, 'gemini_requests': 0 if args.engine == 'local' else None, 'pachinko_rows': len(data['パチンコ']), 'slot_rows': len(data['パチスロ']), 'two_read_agreement': True, 'drive_sent': False}
                 if not args.dry_run:
-                    from market_outbox import backup_validated_report
+                    from functools import partial
+
+                    from market_outbox import backup_validated_report, record_failed_save
                     outbox_token = os.getenv('VER2_PRIVATE_OUTBOX_TOKEN')
-                    save_validated_report(validated_report, directory,
-                                          os.getenv('GAS_URL') or DEFAULT_GAS_URL,
-                                          lambda report: backup_validated_report(report, outbox_token))
+                    gas_url = os.getenv('GAS_URL') or DEFAULT_GAS_URL
+                    failure_callback = (partial(record_failed_save, token=outbox_token)
+                                        if gas_url == DEFAULT_GAS_URL else None)
+                    save_validated_report(validated_report, directory, gas_url,
+                                          partial(backup_validated_report, token=outbox_token),
+                                          failure_callback)
                     summary['drive_sent'] = True
                 else:
                     LOG.info('dry-run: 送信なし')
