@@ -1,5 +1,8 @@
 """ランキング画像をローカルOCRで検証し、両区分100件の正常データのみGASへ送信。"""
 import argparse
+import hashlib
+import socket
+import ssl
 import base64
 import json
 import logging
@@ -648,7 +651,10 @@ class GASRedirect(urllib.request.HTTPRedirectHandler):
 
 def publish(data, gas_url, minimum=100):
     # Validation must precede even construction of the network request.
-    report = format_report(data, minimum)
+    return publish_report(format_report(data, minimum), gas_url)
+
+
+def publish_report(report, gas_url):
     parsed = urlsplit(gas_url)
     if parsed.scheme != 'https' or parsed.hostname != 'script.google.com' or not re.fullmatch(r'/macros/s/[A-Za-z0-9_-]+/exec', parsed.path) or parsed.username or parsed.password or parsed.port not in (None, 443) or parsed.query or parsed.fragment:
         raise DataError('GAS_URLが不正です')
@@ -659,6 +665,44 @@ def publish(data, gas_url, minimum=100):
         if response.status != 200 or not re.fullmatch(r'OK(?:\s.*)?', result, re.DOTALL):
             raise RuntimeError('GAS保存を確認できません')
     LOG.info('GAS保存確認: OK')
+
+
+def save_validated_report(report, directory, gas_url):
+    """Retain the exact POST body and record any ambiguous outcome."""
+    receipt = {'sha256': hashlib.sha256(report.encode('utf-8')).hexdigest(),
+               'state': 'SAVE_OUTCOME_UNKNOWN'}
+    receipt_path = directory / 'save_receipt.json'
+    receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
+    try:
+        publish_report(report, gas_url)
+    except urllib.error.HTTPError as error:
+        receipt['http_status'] = error.code
+        raise
+    except urllib.error.URLError as error:
+        reason = error.reason
+        if isinstance(reason, socket.gaierror):
+            receipt['transport'] = 'DNS'
+        elif isinstance(reason, ssl.SSLError):
+            receipt['transport'] = 'TLS'
+        elif isinstance(reason, TimeoutError):
+            receipt['transport'] = 'TIMEOUT'
+        elif isinstance(reason, OSError):
+            receipt['transport'] = 'NETWORK'
+            receipt['errno'] = reason.errno
+        raise
+    else:
+        receipt['state'] = 'SAVE_ACKNOWLEDGED'
+    finally:
+        receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
+
+
+def compare_saved_report(report_path, destination_path):
+    """Compare an independently read destination against the original POST bytes."""
+    sent = report_path.read_bytes()
+    receipt = json.loads(report_path.with_name('save_receipt.json').read_text(encoding='utf-8'))
+    if hashlib.sha256(sent).hexdigest() != receipt['sha256']:
+        raise DataError('保存用原稿のハッシュ不一致')
+    return 'SAVED' if sent == destination_path.read_bytes() else 'DESTINATION_DIFFERS'
 
 
 def diagnose(page, directory, exc):
@@ -683,7 +727,11 @@ def run():
     parser.add_argument('--dry-run', action='store_true', help='取得・検証のみ。GASに送信しない')
     parser.add_argument('--capture-only', action='store_true', help='撮影のみ。Gemini・GASへの送信なし')
     parser.add_argument('--engine', choices=('local', 'gemini'), default='local')
+    parser.add_argument('--compare-saved', nargs=2, type=Path, metavar=('REPORT', 'DESTINATION'))
     args = parser.parse_args()
+    if args.compare_saved:
+        print(compare_saved_report(*args.compare_saved))
+        return 0
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     directory = Path('diagnostics') / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     page = None
@@ -728,7 +776,7 @@ def run():
                 LOG.info('検証完了: パチンコ=%d件 パチスロ=%d件', len(data['パチンコ']), len(data['パチスロ']))
                 summary = {'mode': 'dry_run' if args.dry_run else 'publish', 'engine': args.engine, 'models': used_models, 'gemini_requests': 0 if args.engine == 'local' else None, 'pachinko_rows': len(data['パチンコ']), 'slot_rows': len(data['パチスロ']), 'two_read_agreement': True, 'drive_sent': False}
                 if not args.dry_run:
-                    publish(data, os.getenv('GAS_URL') or DEFAULT_GAS_URL, 100)
+                    save_validated_report(validated_report, directory, os.getenv('GAS_URL') or DEFAULT_GAS_URL)
                     summary['drive_sent'] = True
                 else:
                     LOG.info('dry-run: 送信なし')
