@@ -667,12 +667,18 @@ def publish_report(report, gas_url):
     LOG.info('GAS保存確認: OK')
 
 
-def save_validated_report(report, directory, gas_url):
+def save_validated_report(report, directory, gas_url, backup=None):
     """Retain the exact POST body and record any ambiguous outcome."""
     receipt = {'sha256': hashlib.sha256(report.encode('utf-8')).hexdigest(),
                'state': 'SAVE_OUTCOME_UNKNOWN'}
     receipt_path = directory / 'save_receipt.json'
     receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
+    if backup is not None:
+        receipt['state'] = 'BACKUP_UNCONFIRMED'
+        receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
+        receipt['backup_path'] = backup(report)
+        receipt['state'] = 'SAVE_OUTCOME_UNKNOWN'
+        receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
     try:
         publish_report(report, gas_url)
     except urllib.error.HTTPError as error:
@@ -776,7 +782,11 @@ def run():
                 LOG.info('検証完了: パチンコ=%d件 パチスロ=%d件', len(data['パチンコ']), len(data['パチスロ']))
                 summary = {'mode': 'dry_run' if args.dry_run else 'publish', 'engine': args.engine, 'models': used_models, 'gemini_requests': 0 if args.engine == 'local' else None, 'pachinko_rows': len(data['パチンコ']), 'slot_rows': len(data['パチスロ']), 'two_read_agreement': True, 'drive_sent': False}
                 if not args.dry_run:
-                    save_validated_report(validated_report, directory, os.getenv('GAS_URL') or DEFAULT_GAS_URL)
+                    from market_outbox import backup_validated_report
+                    outbox_token = os.getenv('VER2_PRIVATE_OUTBOX_TOKEN')
+                    save_validated_report(validated_report, directory,
+                                          os.getenv('GAS_URL') or DEFAULT_GAS_URL,
+                                          lambda report: backup_validated_report(report, outbox_token))
                     summary['drive_sent'] = True
                 else:
                     LOG.info('dry-run: 送信なし')
